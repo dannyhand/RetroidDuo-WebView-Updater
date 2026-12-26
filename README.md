@@ -7,7 +7,7 @@ Updates the Retroid Pocket Duo's built-in WebView from version 133 to 155 on sto
 
 ## Why this exists
 
-Android only lets certain packages act as the system WebView, and the list is built into the firmware. On the Duo, the only one offered is `com.android.webview`. Google's WebView (`com.google.android.webview`) installs fine, but it never shows up under Developer options → WebView implementation.
+Android only lets certain packages act as the system WebView, and the list is built into the firmware. On the Duo, that list has a single entry: `com.android.webview`. Google's WebView (`com.google.android.webview`) installs fine, but it never shows up under Developer options → WebView implementation.
 
 Installing a newer `com.android.webview` doesn't normally work either, because Android refuses an update that isn't signed with the same key as the original.
 
@@ -56,7 +56,7 @@ Newer LineageOS builds of this WebView from APKMirror should install over this o
 
 1. `2-swap.sh` tries a normal install first. If Android refuses it only because of the signature, the script goes on.
 2. It mounts a folder with the new WebView over the stock WebView's folder. The mount exists in memory only. No system partition is written to.
-3. It restarts Android. Android finds a system package with a new signature, accepts it and records the new signature.
+3. It restarts Android. Android finds a system package with a new signature, accepts it and records the new signature. Its log then says `System package com.android.webview signature changed; retaining data`.
 4. It installs the same APK as a normal update. The signature now matches, so Android allows it.
 5. It reboots. The mount is gone and the stock files are untouched, but the update stays.
 
@@ -64,10 +64,10 @@ Retroid's script runner runs a script one line at a time, each in its own shell.
 
 ## Status
 
-- Worked on one Retroid Pocket Duo on stock Android 16 in December 2026. The update was still in place after a reboot.
-- During that first run, the Duo rebooted while `1-check.sh` was running, which it shouldn't do. The cause isn't confirmed. The check included a trial install at the time, so that step was moved to `2-swap.sh` as a precaution.
-- The current version has only been tested in a simulation. Reports from real devices are welcome.
+- Worked on one Retroid Pocket Duo with stock firmware V1.0.0.157 (Android 16) in December 2026. Android's log shows that it accepted the new signature, and the update was still in place after a reboot.
+- That was the first version of the scripts. In the current one, the trial install has moved from `1-check.sh` to the start of `2-swap.sh`. The new `1-check.sh` has run on the same Duo. The new `2-swap.sh` has only been tested in a simulation, but it takes the same steps in the same order.
 - The Duo Lite is untested, so the scripts stop on it.
+- Reports from other Duos and firmware versions are welcome. Please include the whole log.
 
 ## Credits
 
