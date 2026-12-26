@@ -1,0 +1,255 @@
+#!/system/bin/sh
+# WebView updater for the Retroid Pocket Duo (stock firmware, Android 16)
+# https://github.com/dannyhand/RetroidDuo-WebView-Updater
+#
+# USE AT YOUR OWN RISK. This runs as root and comes with no warranty of any kind.
+# The author isn't liable for any damage or data loss. See README.md and LICENSE.
+#
+# Not meant to be picked directly. Run 1-check.sh, then 2-swap.sh.
+#
+# What the swap does:
+#  1. Tries a normal install. If Android refuses it only for its signature, goes on.
+#  2. Mounts a folder holding LineageOS's WebView over the stock WebView folder.
+#     The mount exists in memory only. No system partition is written to.
+#  3. Restarts Android, so it records LineageOS's signature for the package.
+#  4. Installs the same APK as a normal update, which Android now accepts.
+#  5. Reboots. The mount is gone, the installed update stays.
+# If a step fails after the restart, it reboots and the stock WebView is back.
+
+KIT=1.1
+PKG=com.android.webview
+VER=155.0.8059.39
+SIZE=${WVS_SIZE:-258716221}
+SHA256=${WVS_SHA256:-00c422c032cff6e4f893815849379b71a9c24831eaca79301f0e7fb75fd57140}
+SHA1=ced312c87f3f0406d47114176db2988ad39e703a
+MD5=22af5745aa88c6477ed4376cc6b9c68f
+
+# The WVS_ variables are only there so this can be tested away from the Duo.
+R=${WVS_ROOT:-}
+BIN=${WVS_BIN:-/system/bin}
+DL=${WVS_DL:-/sdcard/Download}
+W=$R/data/local/tmp/wvswap
+RAW=$R/data/media/0/Download/webview-swap-log.txt
+OUT=$DL/webview-swap-log.txt
+LOG=$W/log.txt
+NEW=$W/new
+# One run at a time. The name changes with every boot, so an old lock never counts.
+LOCK=$W/lock-$(cat "$R/proc/sys/kernel/random/boot_id" 2>/dev/null)
+WHY=""
+
+nap() { [ -n "$WVS_FAST" ] || sleep "$1"; }
+log() { echo "$(date '+%H:%M:%S') $*" >> "$LOG"; }
+# Everything that changes the Duo goes through act. Retroid runs scripts one line at
+# a time, and a lone line can't find act, so picking this file by mistake does nothing.
+act() { "$@"; }
+stay_awake() { echo wvswap > "$R/sys/power/wake_lock" 2>/dev/null; }
+
+# publish "text" [raw]: writes the log to Download with the result on top.
+# "raw" skips the shared storage layer, for when Android isn't running.
+publish() {
+  { echo "RESULT: $1"; echo; cat "$LOG"; } > "$W/out.txt"
+  [ "$2" = raw ] || { timeout 20 cp "$W/out.txt" "$OUT" 2>/dev/null && return 0; }
+  cp "$W/out.txt" "$RAW" 2>/dev/null
+  chown media_rw:media_rw "$RAW" 2>/dev/null
+  chmod 664 "$RAW" 2>/dev/null
+  return 0
+}
+
+in_init() { nsenter -t 1 -m -- "$@"; }
+pkg_path() { X=$(timeout 30 pm path $PKG 2>/dev/null | head -n 1); echo "${X#package:}"; }
+pkg_ver() { timeout 30 dumpsys package $PKG 2>/dev/null | sed -n 's/^ *versionName=//p' | head -n 1; }
+pkg_sig() { timeout 30 dumpsys package $PKG 2>/dev/null | sed -n 's/.*version:[0-9-]*, signatures:\[\([0-9a-f, ]*\)\].*/\1/p' | head -n 1; }
+provider() { timeout 30 dumpsys webviewupdate 2>/dev/null | head -n 12 >> "$LOG"; }
+
+right_file() {
+  H=$(sha256sum "$1" 2>/dev/null); H=${H%% *}
+  [ "$H" = "$SHA256" ] && return 0
+  A=$(sha1sum "$1" 2>/dev/null); A=${A%% *}
+  B=$(md5sum "$1" 2>/dev/null); B=${B%% *}
+  [ "$A" = "$SHA1" ] && [ "$B" = "$MD5" ]
+}
+
+# Removes only this script's own temporary files.
+clean_staging() {
+  rm -f "${NEW:?}"/*.apk "${W:?}/t1/ok" 2>/dev/null
+  rmdir "${NEW:?}" "${W:?}/t1" "${W:?}/t2" 2>/dev/null
+  return 0
+}
+
+# ---- Checks. Nothing in here changes the Duo. ----
+preflight() {
+  [ "$(id -u)" = 0 ] || { WHY="Not running as root. Use Retroid's Run script as root."; return 1; }
+  for t in nsenter mount umount setsid timeout sha256sum sha1sum md5sum stat df svc reboot pm dumpsys getprop setprop pidof chcon grep sed; do
+    command -v $t >/dev/null 2>&1 || { WHY="This firmware is missing a tool: $t"; return 1; }
+  done
+  [ -x "$BIN/stop" ] && [ -x "$BIN/start" ] || { WHY="This firmware is missing a tool: stop or start"; return 1; }
+
+  M=$(getprop ro.product.model); log "Device: $M, $(getprop ro.build.display.id)"
+  [ "$M" = "Retroid Pocket Duo" ] || { WHY="This was only written for the Retroid Pocket Duo (this is: $M)."; return 1; }
+  [ "$(getprop ro.build.version.sdk)" = 36 ] || { WHY="This was only written for Android 16."; return 1; }
+  E=$(getenforce 2>/dev/null); log "SELinux: $E"
+  [ "$E" != Enforcing ] || { WHY="Turn off Force SELinux in Handheld Settings, Advanced, then try again."; return 1; }
+
+  STOCK=$(pkg_path); OLDVER=$(pkg_ver); OLDSIG=$(pkg_sig)
+  log "Current WebView: $OLDVER, signature $OLDSIG, $STOCK"
+  case "$STOCK" in
+    /data/*) WHY=UPDATED; return 1 ;;
+    /product/*/*.apk|/system/*/*.apk|/system_ext/*/*.apk) ;;
+    *) WHY="Couldn't find the stock WebView (got: $STOCK)."; return 1 ;;
+  esac
+  [ -n "$OLDSIG" ] && [ -n "$OLDVER" ] || { WHY="Couldn't read the stock WebView's version or signature."; return 1; }
+  DIR=${STOCK%/*}; NAME=${STOCK##*/}
+  ls -lR "$R$DIR" >> "$LOG" 2>&1
+  C=0; for f in "$R$DIR"/*.apk; do [ -f "$f" ] && C=$((C+1)); done
+  [ $C = 1 ] || { WHY="The stock WebView folder has $C APKs instead of 1."; return 1; }
+
+  S=$(grep -rlE "require-strict-signature[^>]*$PKG" "$R/system/etc" "$R/system_ext/etc" "$R/product/etc" "$R/vendor/etc" 2>/dev/null | head -n 1)
+  [ -z "$S" ] || { WHY="Retroid pins the WebView's signature ($S), so an update wouldn't survive a reboot."; return 1; }
+
+  SRC=""
+  for f in "$DL"/*.apk "$DL"/*/*.apk; do
+    [ -f "$f" ] || continue
+    [ "$(stat -c %s "$f" 2>/dev/null)" = "$SIZE" ] && { SRC="$f"; break; }
+  done
+  [ -n "$SRC" ] || { WHY="Didn't find LineageOS's WebView $VER (arm64-v8a + arm-v7a) in Download, or the download isn't complete."; return 1; }
+  log "APK: $SRC"
+  right_file "$SRC" || { WHY="The APK doesn't match APKMirror's listing (its SHA-256 is $H). Download it again."; return 1; }
+  log "The APK matches the hash that APKMirror lists"
+
+  set -- $(df -k "$R/data" | tail -n 1); FREE=$4
+  log "Free space: $FREE KB"
+  [ "${FREE:-0}" -gt 1048576 ] 2>/dev/null || { WHY="Free up some internal storage first. This needs 1 GB."; return 1; }
+  L=$(timeout 20 dumpsys battery 2>/dev/null | sed -n 's/^ *level: *//p' | head -n 1)
+  log "Battery: $L%"
+  [ "${L:-0}" -ge 30 ] 2>/dev/null || { WHY="Charge the Duo to at least 30% first."; return 1; }
+
+  mkdir -p "${W:?}/t1" "$W/t2" && : > "${W:?}/t1/ok"
+  in_init mount -o bind "$W/t1" "$W/t2" 2>>"$LOG" && [ -n "$(in_init ls "$W/t2" 2>/dev/null)" ]
+  Q=$?; in_init umount "$W/t2" 2>/dev/null
+  [ $Q = 0 ] || { WHY="A harmless test mount didn't work on this firmware."; return 1; }
+  log "Test mount works"
+
+  return 0
+}
+
+not_ready() { clean_staging; log "Stopped: $1"; publish "NOT READY. $1"; }
+
+already() {
+  clean_staging
+  log "Installed as an update: $(pkg_ver) at $(pkg_path)"; provider
+  log "What Android logged about this package:"
+  grep "$PKG" "$R/data/system/uiderrors.txt" 2>/dev/null | tail -n 5 >> "$LOG"
+  publish "DONE. WebView $(pkg_ver) is installed as an update."
+}
+
+# ---- Once Android has been restarted, a reboot is the way out. ----
+finish() {
+  log "$1"
+  [ "$2" = raw ] || provider
+  tail -n 4 "$R/data/system/uiderrors.txt" >> "$LOG" 2>/dev/null
+  clean_staging
+  publish "$1" "$2"
+  nap 15; act sync
+  act timeout 30 svc power reboot
+  nap 60; act reboot
+  exit 0
+}
+
+swap() {
+  preflight || { if [ "$WHY" = UPDATED ]; then already; else not_ready "$WHY"; fi; return; }
+  log "All checks passed. Trying a normal install first"
+
+  # Android checks the whole file before it compares signatures. Being refused
+  # for the signature alone shows that the APK itself is fine for this device.
+  T=$(act timeout 300 pm install -r -S "$SIZE" < "$SRC" 2>&1); log "Normal install says: $T"
+  case "$T" in
+    *Success*) already; return ;;
+    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*$PKG*) ;;
+    *) not_ready "Android refused the APK for a reason other than its signature: $T"; return ;;
+  esac
+  log "Refused only for its signature, as expected. Preparing the swap"
+  clean_staging; mkdir -p "${NEW:?}"
+  { cp "$SRC" "$NEW/$NAME" && right_file "$NEW/$NAME"; } || { not_ready "Couldn't copy the APK."; return; }
+  X=$(ls -Zd "$R$DIR" 2>/dev/null); X=${X%% *}
+  case "$X" in u:object_r:*) ;; *) X=u:object_r:system_file:s0 ;; esac
+  act chown 0:0 "${NEW:?}" "$NEW/${NAME:?}"; act chmod 755 "${NEW:?}"; act chmod 644 "$NEW/${NAME:?}"
+  act chcon "$X" "${NEW:?}" "$NEW/${NAME:?}" 2>>"$LOG"
+
+  # Without this, Android could keep a cached description of the swapped file.
+  act setprop pm.boot.disable_package_cache true
+  [ "$(getprop pm.boot.disable_package_cache)" = true ] || { not_ready "Couldn't turn off Android's package cache."; return; }
+
+  in_init mount -o bind "$NEW" "$R$DIR" 2>>"$LOG"
+  X=$(in_init sha256sum "$R$DIR/$NAME" 2>/dev/null); Y=$(sha256sum "$NEW/$NAME")
+  if [ -z "$X" ] || [ "${X%% *}" != "${Y%% *}" ]; then
+    in_init umount "$R$DIR" 2>/dev/null
+    act setprop pm.boot.disable_package_cache false
+    not_ready "Couldn't mount the new WebView over the stock one. Nothing was changed."; return
+  fi
+  log "Mounted over $DIR"
+
+  stay_awake
+  # Safety net: reboots after 20 minutes if this script gets stuck or killed.
+  act setsid sh -c "sleep 1200; sync; reboot" </dev/null >/dev/null 2>&1 &
+  OLDPID=$(pidof system_server)
+  log "Restarting Android"
+  publish "WORKING. If the Duo has fully rebooted and this is still here, the swap didn't finish and the stock WebView is back."
+  act sync
+  act "$BIN/stop"
+  I=0; while [ -n "$(pidof system_server)" ] && [ $I -lt 30 ]; do nap 1; I=$((I+1)); done
+  act timeout 10 vdc volume abort_fuse >/dev/null 2>&1
+  act setprop sys.boot_completed 0
+  act "$BIN/start"
+
+  I=0
+  while [ $I -lt 300 ]; do
+    NOW=$(pidof system_server)
+    [ "$(getprop sys.boot_completed)" = 1 ] && [ -n "$NOW" ] && [ "$NOW" != "$OLDPID" ] && break
+    nap 1; I=$((I+1))
+  done
+  [ $I -lt 300 ] || finish "FAILED. Android didn't come back within 5 minutes. The stock WebView is back after the reboot." raw
+  log "Android came back after about $I seconds"
+  nap 25
+  I=0; while [ -z "$(pkg_path)" ] && [ $I -lt 45 ]; do nap 2; I=$((I+1)); done
+
+  V=$(pkg_ver); G=$(pkg_sig); log "Now registered: $V, signature $G, $(pkg_path)"
+  { [ "$V" = "$VER" ] && [ -n "$G" ] && [ "$G" != "$OLDSIG" ]; } ||
+    finish "FAILED. Android didn't accept the swapped WebView. The stock WebView is back after the reboot."
+
+  T=$(act timeout 300 pm install -r -S "$SIZE" < "$NEW/$NAME" 2>&1); log "Install says: $T"
+  case "$T" in *Success*) ;; *) finish "FAILED. The update didn't install ($T). The stock WebView is back after the reboot." ;; esac
+  P=$(pkg_path); V=$(pkg_ver); log "Installed: $V at $P"
+  case "$P" in /data/*) ;; *) finish "FAILED. The update isn't where it should be ($P). The stock WebView is back after the reboot." ;; esac
+  finish "SUCCESS. WebView $V is installed. Once the Duo has rebooted, run 1-check.sh again to confirm."
+}
+
+# ---- Start ----
+case "$1" in
+  check|swap)
+    mkdir -p "${W:?}" || { echo "RESULT: NOT READY. Couldn't create a work folder." > "$OUT"; exit 0; }
+    if ! mkdir "${LOCK:?}" 2>/dev/null; then
+      echo "RESULT: STILL WORKING on an earlier run. If this is still here after 10 minutes, reboot the Duo and try again." > "$OUT"
+      exit 0
+    fi
+    for f in "${W:?}"/lock-*; do [ "$f" = "$LOCK" ] || rmdir "$f" 2>/dev/null; done
+    cp "$0" "${W:?}/run.sh" || { rmdir "${LOCK:?}"; echo "RESULT: NOT READY. Couldn't copy the script." > "$OUT"; exit 0; }
+    : > "$LOG"
+    publish "STILL CHECKING. Close this file and open it again in a minute."
+    act setsid sh "${W:?}/run.sh" "go-$1" </dev/null >/dev/null 2>&1 &
+    ;;
+  go-check)
+    trap '' HUP; cd /
+    log "Check only (kit $KIT)"
+    if preflight; then clean_staging; publish "READY. You can run 2-swap.sh."
+    elif [ "$WHY" = UPDATED ]; then already
+    else not_ready "$WHY"; fi
+    rmdir "${LOCK:?}"
+    ;;
+  go-swap)
+    trap '' HUP; cd /
+    log "Swap started (kit $KIT)"
+    swap
+    rmdir "${LOCK:?}"
+    ;;
+esac
+exit 0

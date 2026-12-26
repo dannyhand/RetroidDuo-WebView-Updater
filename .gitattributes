@@ -1,0 +1,3 @@
+# Android's shell can't run scripts that have Windows line endings.
+*.sh text eol=lf
+files/*.txt text eol=lf
