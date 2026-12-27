@@ -46,11 +46,13 @@ You can delete the APK and the kit afterwards.
 
 ## Undo
 
-Open the app info page that shows `com.android.webview` at the bottom, tap the three dots and choose **Uninstall updates**. Then reboot.
+Open the app info page that shows `com.android.webview` at the bottom, tap the three dots and choose **Uninstall updates**. Then reboot. This goes back to the stock version 133, even if you've installed newer updates since. To get off 133 again, you'd need the scripts again.
 
 ## Later updates
 
-Newer LineageOS builds of this WebView from APKMirror should install over this one like any other app update, without the scripts.
+Once 155 is in place, newer WebViews signed by LineageOS install over it like any other app update, without the scripts. This has worked on a real Duo with 159.0.8154.80. WebViews from anyone else are refused, because they're signed with a different key.
+
+New versions show up on [APKMirror](https://www.apkmirror.com/apk/lineageos/android-system-webview-2/), but it can be weeks behind LineageOS. The current one is also inside LineageOS's [official builds for the Duo](https://download.lineageos.org/devices/RPDuo/builds), at `app/webview/webview.apk` in the product partition. That's where 159 came from.
 
 ## How it works
 
